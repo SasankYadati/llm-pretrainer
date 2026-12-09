@@ -148,7 +148,7 @@ class DecoderLayer(nn.Module):
         return x
 
 class Llama(nn.Module):
-    def __init__(self, model_config):
+    def __init__(self, model_config, tie_embeddings=False):
         super().__init__()
         assert model_config.hidden_size % model_config.num_attention_heads == 0
         assert model_config.num_attention_heads % model_config.num_key_value_heads == 0
@@ -169,6 +169,26 @@ class Llama(nn.Module):
         ])
         self.final_proj = nn.Linear(self.hidden_size, self.vocab_size, bias=False)
         self.final_norm = TritonRMSNorm(self.hidden_size, eps=model_config.rms_norm_eps)
+
+        # SmolLM-360M sets tie_word_embeddings=True: the input embedding and the
+        # output projection share one vocab_size x hidden_size matrix.
+        self.tie_embeddings = tie_embeddings
+        if tie_embeddings:
+            # nn.Embedding initializes from N(0, 1). Shared with the output layer,
+            # that gives logits with std ~sqrt(hidden_size) at step 0, so use a
+            # small std instead.
+            nn.init.normal_(self.embedding.weight, mean=0.0, std=0.02)
+            self.final_proj.weight = self.embedding.weight
+
+    def flop_params(self):
+        """Parameters that take part in a matrix multiply, for the 6*N FLOPs estimate.
+
+        Counts every nn.Linear weight, including the output projection. Skips the
+        embedding lookup (it reads one row per token and does no matmul) and the
+        RMSNorm weights (elementwise). A tied output weight is counted once, as a
+        Linear weight.
+        """
+        return sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
 
     def forward(self, input_ids, attention_mask=None, position_ids: torch.Tensor = None):
         x = self.embedding(input_ids)

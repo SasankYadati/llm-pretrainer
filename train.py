@@ -20,9 +20,13 @@ def calculate_mfu(tokens_per_second, num_params):
     """
     Calculate Model FLOPs Utilization (MFU) using 6*N*D as approximation for flops required.
 
+    Attention score FLOPs (12 * layers * hidden * seq_len per token) are left out.
+    At seq_len 512 they add about 9% on top of 6*N.
+
     Args:
         tokens_per_second: Training throughput (tokens processed per second)
-        num_params: Number of model parameters (N)
+        num_params: Number of matmul parameters (N), from Llama.flop_params().
+            Do not pass the total parameter count: the embedding table does no matmul.
 
     Returns:
         mfu: Model FLOPs Utilization as a percentage (0-100)
@@ -55,6 +59,9 @@ if __name__ == '__main__':
 
     # model config
     parser.add_argument("--model_name", type=str, default="HuggingFaceTB/SmolLM-360M")
+    # Share the input embedding with the output projection, as SmolLM-360M does.
+    # Off by default so the part 1 hero run (untied, 409M params) stays reproducible.
+    parser.add_argument("--tie_embeddings", action="store_true")
 
     # training
     parser.add_argument("--seed", type=int, default=42)
@@ -89,6 +96,7 @@ if __name__ == '__main__':
             "model": args.model_name,
             "learning_rate": args.learning_rate,
             "seed": args.seed,
+            "tie_embeddings": args.tie_embeddings,
         },
     )
 
@@ -98,7 +106,8 @@ if __name__ == '__main__':
 
     model_config = AutoConfig.from_pretrained(args.model_name)
 
-    model = Llama(model_config=model_config)
+    model = Llama(model_config=model_config, tie_embeddings=args.tie_embeddings)
+    flop_params = model.flop_params()
     model = torch.compile(model)
     model.to(device)
     model.train()
@@ -123,6 +132,7 @@ if __name__ == '__main__':
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Trainable parameters: {num_params:,}")
+    print(f"Matmul parameters (used for MFU): {flop_params:,}")
 
     trained_token, step = 0, 0
 
@@ -156,7 +166,7 @@ if __name__ == '__main__':
         tokens_per_second = tokens_per_step / step_duration
 
         is_warmup = step <= warmup_steps
-        mfu = None if is_warmup else calculate_mfu(tokens_per_second, num_params)
+        mfu = None if is_warmup else calculate_mfu(tokens_per_second, flop_params)
         mfu_str = "warming up" if is_warmup else f"{mfu:.1f}%"
         print(
             f"Step: {step}, Loss: {loss:.4f}, "
